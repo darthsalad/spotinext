@@ -1,0 +1,30 @@
+# Rebuild the download API so it picks up the latest yt-dlp. yt-dlp is unpinned
+# in server/requirements.txt and breaks whenever YouTube changes its player JS,
+# so a periodic no-cache rebuild keeps downloads working.
+name: Redeploy API
+
+on:
+  schedule:
+    # 03:00 UTC on days 1, 4, 7, ... of each month (every ~3 days)
+    - cron: "0 3 */3 * *"
+  workflow_dispatch:
+
+concurrency:
+  group: fly-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      # --no-cache: otherwise the builder reuses the cached pip layer and the
+      # old yt-dlp
+      - run: flyctl deploy --remote-only --no-cache
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
