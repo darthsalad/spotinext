@@ -4,7 +4,7 @@ FROM denoland/deno:bin AS deno
 # PO token provider (bgutil) for yt-dlp; runs on deno in the final image.
 # Keep in sync with bgutil-ytdlp-pot-provider in requirements.txt
 FROM node:22-bookworm-slim AS bgutil
-ARG BGUTIL_VERSION=2.0.1
+ARG BGUTIL_VERSION=2.0.2
 ADD https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git#${BGUTIL_VERSION} /src
 WORKDIR /src/server
 RUN npm ci --omit=dev --no-audit --no-fund
