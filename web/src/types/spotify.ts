@@ -39,6 +39,9 @@ export type Track = {
 	album: Album;
 };
 
+/** A track plus when it was added to the playlist (null on very old playlists). */
+export type PlaylistTrack = Track & { added_at: string | null };
+
 export type Episode = { type: "episode"; id: string; name: string };
 
 export type CurrentlyPlaying = {

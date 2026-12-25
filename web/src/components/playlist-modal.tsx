@@ -1,15 +1,23 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
-import { Download, Loader2, Music2, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type InfiniteData, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowUpDown, Download, Loader2, Music2, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { TrackRow } from "@/components/track-row";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuRadioGroup,
+	DropdownMenuRadioItem,
+	DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/components/ui/use-toast";
 import { trackEvent } from "@/lib/analytics";
 import { downloadPlaylist, pickSaveTarget, type PlaylistProgress, type SaveTarget } from "@/lib/downloader";
 import { getPref } from "@/lib/prefs";
-import { getAllPlaylistTracks, getPlaylistTracks, playlistTotal } from "@/lib/spotify";
+import { sortTracks, TRACK_SORTS, type TrackSort } from "@/lib/sort-tracks";
+import { getAllPlaylistPages, getAllPlaylistTracks, getPlaylistTracks, type PlaylistPage, playlistTotal } from "@/lib/spotify";
 import type { Playlist } from "@/types/spotify";
 
 type DownloadAllState =
@@ -22,9 +30,13 @@ type DownloadAllState =
 export function PlaylistModal({ playlist, onClose }: { playlist: Playlist | null; onClose: () => void }) {
 	const open = !!playlist;
 	const sentinelRef = useRef<HTMLDivElement>(null);
+	const listRef = useRef<HTMLDivElement>(null);
 	const abortRef = useRef<AbortController | null>(null);
 	const [dl, setDl] = useState<DownloadAllState>({ phase: "idle" });
+	const [sort, setSort] = useState<TrackSort>("default");
+	const [loadedCount, setLoadedCount] = useState(0);
 	const { toast } = useToast();
+	const queryClient = useQueryClient();
 
 	const { data, error, fetchNextPage, hasNextPage, isFetchingNextPage, isLoading } = useInfiniteQuery({
 		queryKey: ["playlist-tracks", playlist?.id],
@@ -34,7 +46,45 @@ export function PlaylistModal({ playlist, onClose }: { playlist: Playlist | null
 		enabled: open,
 		staleTime: 5 * 60_000,
 	});
-	const tracks = data?.pages.flatMap((p) => p.tracks) ?? [];
+	// Spotify can't sort, so sorting needs every page; until then the list stays in playlist order
+	const loadingForSort = sort !== "default" && hasNextPage && !error;
+	const activeSort = loadingForSort ? "default" : sort;
+	const rows = useMemo(() => {
+		// the playlist position keys each row, so a running download survives a re-sort
+		const tracks = data?.pages.flatMap((p) => p.tracks).map((t, position) => ({ ...t, position })) ?? [];
+		return sortTracks(tracks, activeSort);
+	}, [data, activeSort]);
+
+	// loads the missing pages in parallel into the list's own cache, which clears hasNextPage
+	const { error: sortError } = useQuery({
+		queryKey: ["playlist-tracks-rest", playlist?.id],
+		queryFn: async ({ signal }) => {
+			const listKey = ["playlist-tracks", playlist!.id];
+			const loaded = queryClient.getQueryData<InfiniteData<PlaylistPage, number>>(listKey);
+			const pages = await getAllPlaylistPages(playlist!.id, {
+				loaded: loaded?.pages,
+				signal,
+				onProgress: setLoadedCount,
+			});
+			await queryClient.cancelQueries({ queryKey: listKey });
+			queryClient.setQueryData<InfiniteData<PlaylistPage, number>>(listKey, {
+				pages,
+				pageParams: pages.map((_, i) => (i ? pages[i - 1].nextOffset! : 0)),
+			});
+			return null;
+		},
+		enabled: open && loadingForSort,
+		gcTime: 0,
+	});
+	useEffect(() => {
+		if (!sortError) return;
+		setSort("default");
+		toast({ variant: "destructive", title: "Couldn't sort this playlist", description: sortError.message });
+	}, [sortError, toast]);
+
+	useEffect(() => {
+		listRef.current?.scrollTo({ top: 0 });
+	}, [activeSort]);
 
 	// load the next page when the end of the list scrolls into view
 	useEffect(() => {
@@ -42,13 +92,13 @@ export function PlaylistModal({ playlist, onClose }: { playlist: Playlist | null
 		if (!el) return;
 		const observer = new IntersectionObserver(
 			(entries) => {
-				if (entries[0].isIntersecting && hasNextPage && !isFetchingNextPage) fetchNextPage();
+				if (entries[0].isIntersecting && hasNextPage && !isFetchingNextPage && !loadingForSort) fetchNextPage();
 			},
 			{ threshold: 0.1 }
 		);
 		observer.observe(el);
 		return () => observer.disconnect();
-	}, [hasNextPage, isFetchingNextPage, fetchNextPage, isLoading]);
+	}, [hasNextPage, isFetchingNextPage, fetchNextPage, isLoading, loadingForSort]);
 
 	// closing the dialog cancels a running "Download all"
 	useEffect(() => {
@@ -56,6 +106,7 @@ export function PlaylistModal({ playlist, onClose }: { playlist: Playlist | null
 		abortRef.current?.abort();
 		abortRef.current = null;
 		setDl({ phase: "idle" });
+		setSort("default");
 	}, [open]);
 	useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -74,7 +125,7 @@ export function PlaylistModal({ playlist, onClose }: { playlist: Playlist | null
 		abortRef.current = controller;
 		setDl({ phase: "preparing", target: target.kind });
 		try {
-			const all = await getAllPlaylistTracks(playlist.id);
+			const all = await getAllPlaylistTracks(playlist.id, controller.signal);
 			if (controller.signal.aborted) return;
 			setDl({ phase: "downloading", target: target.kind, done: 0, failed: [], total: all.length });
 
@@ -197,6 +248,32 @@ export function PlaylistModal({ playlist, onClose }: { playlist: Playlist | null
 								<X size={16} />
 							</Button>
 						)}
+						<DropdownMenu>
+							<DropdownMenuTrigger asChild>
+								<Button
+									variant="outline"
+									className="ml-auto h-11 shrink-0 px-3.5 sm:px-4"
+									disabled={isLoading || !!error}
+									aria-label={`Sort tracks: ${TRACK_SORTS.find((s) => s.value === sort)?.label}`}
+								>
+									{loadingForSort ? <Loader2 size={16} className="animate-spin" /> : <ArrowUpDown size={16} />}
+									<span className="hidden sm:inline">
+										{loadingForSort
+											? `Loading ${loadedCount} / ${playlist && playlistTotal(playlist)}`
+											: TRACK_SORTS.find((s) => s.value === sort)?.label}
+									</span>
+								</Button>
+							</DropdownMenuTrigger>
+							<DropdownMenuContent align="end" className="w-44">
+								<DropdownMenuRadioGroup value={sort} onValueChange={(v) => setSort(v as TrackSort)}>
+									{TRACK_SORTS.map((s) => (
+										<DropdownMenuRadioItem key={s.value} value={s.value}>
+											{s.label}
+										</DropdownMenuRadioItem>
+									))}
+								</DropdownMenuRadioGroup>
+							</DropdownMenuContent>
+						</DropdownMenu>
 					</div>
 
 					<div className="mt-2 min-h-4 font-mono text-[11px] text-muted-foreground" aria-live="polite">
@@ -209,7 +286,7 @@ export function PlaylistModal({ playlist, onClose }: { playlist: Playlist | null
 					</div>
 				</DialogHeader>
 
-				<div className="flex-1 overflow-y-auto px-3 py-3 sm:px-4">
+				<div ref={listRef} className="flex-1 overflow-y-auto px-3 py-3 sm:px-4">
 					{isLoading ? (
 						<div className="space-y-4 p-2">
 							{[...Array(8)].map((_, i) => (
@@ -226,8 +303,8 @@ export function PlaylistModal({ playlist, onClose }: { playlist: Playlist | null
 						<p className="p-2 text-sm text-destructive">Couldn't load this playlist: {(error as Error).message}</p>
 					) : (
 						<div className="space-y-0.5">
-							{tracks.map((track, i) => (
-								<TrackRow key={`${track.id}-${i}`} track={track} index={i} source="playlist_track" showArt />
+							{rows.map((track, i) => (
+								<TrackRow key={`${track.id}-${track.position}`} track={track} index={i} source="playlist_track" showArt />
 							))}
 							<div ref={sentinelRef} className="py-2">
 								{isFetchingNextPage && (
